@@ -1,46 +1,49 @@
 """
-Utility module for persisting edited node files to disk.
-
-Provides:
+Persisting edited files to disk, and describing pending edits as diffs.
 
     apply_changes(file_path, new_content)
-        Write new_content to file_path directly on disk.
+        Write new_content to disk, keeping the file's line endings and BOM.
 
-    build_diff_payload(virtual_files)
-        Compute a structured per-file diff (hunks with line numbers) from the
-        current virtual_files dict vs. what is currently on disk.
-        Used to feed the frontend diff viewer before asking the user to accept.
+    build_diff_payload(virtual_files, repo_path)
+        Structured per-file diff (hunks with line numbers) of virtual_files
+        against disk, for the frontend diff viewer.
 """
 
 import difflib
 from pathlib import Path
-from typing import Optional
+
+from utils.repo import read_source, to_relative
+
+CONTEXT_LINES = 3
 
 
 def apply_changes(file_path: str, new_content: str) -> None:
-    """Persist ``new_content`` to ``file_path``.
+    """Overwrite file_path with new_content (whose newlines are \\n).
 
-    Parameters
-    ----------
-    file_path : str
-        Absolute path to the target file.
-    new_content : str
-        Full file content to write (overwrites existing content).
-
-    Raises
-    ------
-    OSError
-        If the file cannot be written (e.g. permission denied).
+    Existing files keep their dominant line-ending style and UTF-8 BOM, so a
+    one-line edit doesn't show up as a whole-file change in git.
     """
     target = Path(file_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(new_content, encoding="utf-8")
+
+    old = target.read_bytes() if target.exists() else b""
+    text = new_content.replace("\r\n", "\n")
+    crlf = old.count(b"\r\n")
+    if crlf > old.count(b"\n") - crlf:
+        text = text.replace("\n", "\r\n")
+    data = text.encode("utf-8")
+    if old.startswith(b"\xef\xbb\xbf"):
+        data = b"\xef\xbb\xbf" + data
+    target.write_bytes(data)
 
 
-def _parse_hunks(diff_lines: list[str]) -> list[dict]:
+def read_disk_version(file_path: str) -> str | None:
+    """Current on-disk text, or None if the file doesn't exist."""
+    return read_source(file_path) if Path(file_path).exists() else None
+
+
+def build_hunks(old: str, new: str) -> list[dict]:
     """
-    Convert unified diff lines into a list of hunk dicts.
-
     Each hunk:
       {
         "old_start": int, "old_count": int,
@@ -48,94 +51,64 @@ def _parse_hunks(diff_lines: list[str]) -> list[dict]:
         "lines": [{"type": "context"|"add"|"remove", "content": str}, ...]
       }
     """
-    hunks: list[dict] = []
-    current: Optional[dict] = None
+    # split("\n") rather than splitlines(): a change that only adds or removes the
+    # final newline must still show up as a diff.
+    old_lines = old.split("\n") if old else []
+    new_lines = new.split("\n") if new else []
 
-    for raw in diff_lines:
-        # Skip file header lines (--- / +++)
-        if raw.startswith("--- ") or raw.startswith("+++ "):
-            continue
-
-        if raw.startswith("@@"):
-            # e.g.  @@ -12,4 +12,5 @@
-            import re
-            m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", raw)
-            if m:
-                if current is not None:
-                    hunks.append(current)
-                current = {
-                    "old_start": int(m.group(1)),
-                    "old_count": int(m.group(2) or 1),
-                    "new_start": int(m.group(3)),
-                    "new_count": int(m.group(4) or 1),
-                    "lines": [],
-                }
-        elif current is not None:
-            if raw.startswith("+"):
-                current["lines"].append({"type": "add", "content": raw[1:]})
-            elif raw.startswith("-"):
-                current["lines"].append({"type": "remove", "content": raw[1:]})
+    hunks = []
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    for group in matcher.get_grouped_opcodes(CONTEXT_LINES):
+        lines = []
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                lines += [{"type": "context", "content": l} for l in old_lines[i1:i2]]
             else:
-                current["lines"].append({"type": "context", "content": raw[1:] if raw.startswith(" ") else raw})
-
-    if current is not None:
-        hunks.append(current)
-
+                lines += [{"type": "remove", "content": l} for l in old_lines[i1:i2]]
+                lines += [{"type": "add", "content": l} for l in new_lines[j1:j2]]
+        i1, i2, j1, j2 = group[0][1], group[-1][2], group[0][3], group[-1][4]
+        hunks.append({
+            "old_start": i1 + 1 if i2 > i1 else i1, "old_count": i2 - i1,
+            "new_start": j1 + 1 if j2 > j1 else j1, "new_count": j2 - j1,
+            "lines": lines,
+        })
     return hunks
 
 
-def build_diff_payload(virtual_files: dict) -> list[dict]:
+def build_diff_payload(virtual_files: dict, repo_path: str) -> list[dict]:
     """
-    Compute a structured per-file diff for all files in ``virtual_files``.
-
-    For each file, reads the current on-disk version (or treats it as empty
-    if the file doesn't exist yet), then computes a unified diff against the
-    virtual (proposed) content and parses it into hunks with line numbers.
-
-    Returns
-    -------
-    list[dict]
-        One entry per modified file:
+    One entry per file that differs from disk:
         {
-          "file": str,
-          "hunks": [
-            {
-              "old_start": int, "old_count": int,
-              "new_start": int, "new_count": int,
-              "lines": [{"type": "context"|"add"|"remove", "content": str}]
-            },
-            ...
-          ]
+          "file": absolute path (the id used in accept/decline replies),
+          "display_path": repo-relative path,
+          "is_new": bool,
+          "new_content": full proposed text (for the editor's diff view),
+          "hunks": [...]   # see build_hunks
         }
-
-        Files with no diff (content identical to disk) are omitted.
     """
     result = []
-
     for filepath, new_content in virtual_files.items():
-        # Read existing on-disk content (empty string if file doesn't exist yet)
-        try:
-            old_content = Path(filepath).read_text(encoding="utf-8")
-        except FileNotFoundError:
-            old_content = ""
-
-        old_lines = old_content.splitlines(keepends=True)
-        new_lines = new_content.splitlines(keepends=True)
-
-        diff = list(difflib.unified_diff(
-            old_lines,
-            new_lines,
-            fromfile=filepath,
-            tofile=filepath,
-            lineterm="",
-        ))
-
-        if not diff:
-            continue  # file unchanged — skip
-
-        hunks = _parse_hunks(diff)
-        result.append({"file": filepath, "hunks": hunks})
-
+        old = read_disk_version(filepath)
+        if old == new_content:
+            continue
+        result.append({
+            "file": filepath,
+            "display_path": to_relative(repo_path, filepath),
+            "is_new": old is None,
+            "new_content": new_content,
+            "hunks": build_hunks(old or "", new_content),
+        })
     return result
 
 
+def format_unified(files: list[dict]) -> str:
+    """Plain-text rendering of build_diff_payload(), for clients without a diff UI."""
+    marks = {"add": "+", "remove": "-", "context": " "}
+    out = []
+    for f in files:
+        out.append(f"--- {'/dev/null' if f['is_new'] else f['display_path']}")
+        out.append(f"+++ {f['display_path']}")
+        for h in f["hunks"]:
+            out.append(f"@@ -{h['old_start']},{h['old_count']} +{h['new_start']},{h['new_count']} @@")
+            out += [marks[l["type"]] + l["content"] for l in h["lines"]]
+    return "\n".join(out)

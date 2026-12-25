@@ -16,10 +16,11 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parents[1] / ".env")
 # Propagate LangSmith API key for LangChain compatibility
 if os.getenv("LANGSMITH_API_KEY"):
     os.environ.setdefault("LANGCHAIN_API_KEY", os.getenv("LANGSMITH_API_KEY"))
+    # Ensure tracing is enabled before any LangChain objects are instantiated
+    os.environ.setdefault("LANGSMITH_TRACING", "true")
 else:
-    raise RuntimeError("LANGSMITH_API_KEY not found in .env – LangSmith tracing cannot work.")
-# Ensure tracing is enabled before any LangChain objects are instantiated
-os.environ.setdefault("LANGSMITH_TRACING", "true")
+    # Tracing is optional: without a key, turn it off instead of failing every upload
+    os.environ["LANGSMITH_TRACING"] = "false"
 # Default to local Ollama endpoint if not set
 if not os.getenv("LOCAL_LLM_ENDPOINT"):
     os.environ["LOCAL_LLM_ENDPOINT"] = "http://localhost:11434/v1"
@@ -63,7 +64,8 @@ def get_llm(model=None, **kwargs):
         model_name = "gemini-2.0-flash-lite"
     defaults = dict(
         model=model_name,
-        max_retries=5,
+        max_retries=2,
+        timeout=120,  # seconds per request; without it a stalled provider hangs the chat forever
         rate_limiter=_rate_limiter,
     )
     defaults.update(kwargs)
@@ -103,9 +105,10 @@ def get_llm(model=None, **kwargs):
 llm = get_llm(model="qwen2.5-coder:7b")
 
 # Gemini for structured output and tool calling
-gemini_llm = get_llm(model="gemini-3.8-flash")
+# Override with CODING_MODEL in .env; whatever you pick must support both.
+gemini_llm = get_llm(model=os.getenv("CODING_MODEL") or "gemini-3.8-flash")
 
-# Shared Gemini 2.5 Flash instance for chat (which requires tool calling)
+# Same instance for chat (which requires tool calling)
 flash_llm = gemini_llm
 chat_llm = flash_llm
 

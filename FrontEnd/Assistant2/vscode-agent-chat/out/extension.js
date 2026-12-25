@@ -37,12 +37,14 @@ exports.activate = activate;
 exports.deactivate = deactivate;
 const vscode = __importStar(require("vscode"));
 const chatViewProvider_1 = require("./chatViewProvider");
+const diffPreview_1 = require("./diffPreview");
 function activate(context) {
-    const provider = new chatViewProvider_1.ChatViewProvider(context.extensionUri);
-    context.subscriptions.push(vscode.window.registerWebviewViewProvider(chatViewProvider_1.ChatViewProvider.viewType, provider));
-    context.subscriptions.push(vscode.commands.registerCommand('aiCodingAssistant.newSession', () => {
-        provider.startNewSession();
-    }));
+    const diffPreview = new diffPreview_1.DiffPreview();
+    const provider = new chatViewProvider_1.ChatViewProvider(context.extensionUri, diffPreview);
+    context.subscriptions.push(diffPreview.register(), vscode.window.registerWebviewViewProvider(chatViewProvider_1.ChatViewProvider.viewType, provider, {
+        // Keep the conversation (and any open review) when the sidebar is hidden.
+        webviewOptions: { retainContextWhenHidden: true },
+    }), vscode.commands.registerCommand('aiCodingAssistant.newSession', () => provider.startNewSession()));
 }
 function deactivate() { }
 //# sourceMappingURL=extension.js.map

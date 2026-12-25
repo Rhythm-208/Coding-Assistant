@@ -25,6 +25,7 @@ def plan_review(state: AgentState) -> dict:
     decision = interrupt({
         "type": "plan_review",
         "changes_to_make": changes,
+        "diagnosis": state.get("Diagnose") or "",
         "message": "Enter 'y' to approve, 'n' to reject, or type your comment/feedback to edit: "
     })
     

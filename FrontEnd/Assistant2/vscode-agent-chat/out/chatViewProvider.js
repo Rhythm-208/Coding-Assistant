@@ -40,14 +40,15 @@ const agentClient_1 = require("./agentClient");
 /**
  * Webview sidebar that lets the user chat with the Agent2.py backend.
  * Every user message is sent with the current thread_id and the
- * workspace's repo_path; the AI reply is streamed back into the panel.
+ * workspace's repo_path; the reply is posted back into the panel.
  */
 class ChatViewProvider {
-    constructor(_extensionUri) {
+    constructor(_extensionUri, _diffPreview) {
         this._extensionUri = _extensionUri;
+        this._diffPreview = _diffPreview;
         this._threadId = (0, crypto_1.randomUUID)();
     }
-    resolveWebviewView(webviewView, _context, _token) {
+    resolveWebviewView(webviewView) {
         this._view = webviewView;
         webviewView.webview.options = {
             enableScripts: true,
@@ -59,17 +60,19 @@ class ChatViewProvider {
                 case 'userMessage':
                     await this._handleUserMessage(msg.value ?? '');
                     break;
+                case 'openDiff':
+                    await this._diffPreview.open(msg.value ?? '');
+                    break;
                 case 'newSession':
-                    this._threadId = (0, crypto_1.randomUUID)();
-                    this._post('sessionReset', this._threadId);
+                    this.startNewSession();
                     break;
             }
         });
     }
-    /** Called from a command palette entry / button to start a fresh thread. */
+    /** Called from the command palette or the panel's button to start a fresh thread. */
     startNewSession() {
         this._threadId = (0, crypto_1.randomUUID)();
-        this._post('sessionReset', this._threadId);
+        this._post('sessionReset');
     }
     async _handleUserMessage(message) {
         const trimmed = message.trim();
@@ -78,25 +81,33 @@ class ChatViewProvider {
         }
         const repoPath = this._getRepoPath();
         if (!repoPath) {
-            this._post('agentMessage', 'No workspace folder is open. Open the repo you want the assistant to work on and try again.');
+            this._post('agentMessage', {
+                response: 'No workspace folder is open. Open the repo you want the assistant to work on and try again.',
+            });
             return;
         }
+        const baseUrl = vscode.workspace
+            .getConfiguration('aiCodingAssistant')
+            .get('serverUrl', 'http://127.0.0.1:8000');
+        const threadId = this._threadId;
+        let reply;
         this._post('agentThinking', true);
         try {
-            const reply = await (0, agentClient_1.sendMessageToAgent)(trimmed, this._threadId, repoPath);
-            this._post('agentMessage', reply);
+            reply = await (0, agentClient_1.sendMessageToAgent)(trimmed, threadId, repoPath, baseUrl);
         }
         catch (err) {
             const text = err instanceof agentClient_1.AgentApiError ? err.message : `Unexpected error: ${err.message}`;
-            this._post('agentMessage', `⚠️ ${text}`);
+            reply = { response: `⚠️ ${text}` };
         }
-        finally {
-            this._post('agentThinking', false);
+        if (threadId !== this._threadId) {
+            return; // the user started a new session while this was running
         }
+        this._diffPreview.setFiles(reply.interrupt?.files ?? []);
+        this._post('agentThinking', false);
+        this._post('agentMessage', reply);
     }
     _getRepoPath() {
-        const folders = vscode.workspace.workspaceFolders;
-        return folders && folders.length > 0 ? folders[0].uri.fsPath : undefined;
+        return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     }
     _post(type, value) {
         this._view?.webview.postMessage({ type, value });
@@ -104,7 +115,7 @@ class ChatViewProvider {
     _getHtml(webview) {
         const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this._extensionUri, 'media', 'main.js'));
         const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this._extensionUri, 'media', 'main.css'));
-        const nonce = getNonce();
+        const nonce = (0, crypto_1.randomBytes)(16).toString('hex');
         return /* html */ `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -120,9 +131,9 @@ class ChatViewProvider {
   <div id="toolbar">
     <button id="new-session-btn" title="Start a new conversation">New session</button>
   </div>
-  <div id="chat-log"></div>
+  <div id="chat-log" role="log"></div>
   <div id="input-row">
-    <textarea id="message-input" rows="2" placeholder="Describe a bug to fix or a feature to add…"></textarea>
+    <textarea id="message-input" rows="2" aria-label="Message" placeholder="Ask about the code, or describe a bug to fix or a feature to add…"></textarea>
     <button id="send-btn">Send</button>
   </div>
   <script nonce="${nonce}" src="${scriptUri}"></script>
@@ -132,12 +143,4 @@ class ChatViewProvider {
 }
 exports.ChatViewProvider = ChatViewProvider;
 ChatViewProvider.viewType = 'aiCodingAssistant.chatView';
-function getNonce() {
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    let text = '';
-    for (let i = 0; i < 32; i++) {
-        text += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
-    return text;
-}
 //# sourceMappingURL=chatViewProvider.js.map

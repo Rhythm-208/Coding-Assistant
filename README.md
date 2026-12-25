@@ -11,7 +11,7 @@ An AI coding assistant built on [LangGraph](https://github.com/langchain-ai/lang
 
 There are two layers:
 
-1. **Chat agent** (`Agent2.py`) — a conversational LangGraph agent (Gemini 2.5 Flash by default) that talks to the user, holds the conversation thread, and has a single tool, `run_assistant`, which delegates any actual code change to the workflow below.
+1. **Chat agent** (`Agent2.py`) — a conversational agent that talks to the user and holds the conversation thread. It answers questions about the code itself with read-only tools (`list_files`, `search_code`, `read_file`), and delegates any code change to the workflow below through `run_assistant`.
 2. **Assistant workflow** (`Assistant.py`) — a `StateGraph` that does the real work: diagnosing the problem, proposing a plan, generating diffs, validating and applying them, running the result in a sandboxed container, and pausing for human-in-the-loop (HITL) review at key checkpoints.
 
 The chat agent and the workflow communicate through LangGraph's `interrupt()` / `Command(resume=...)` mechanism, so a long-running workflow can pause mid-graph, surface a question to the user in chat, and resume exactly where it left off once they reply.
@@ -23,7 +23,7 @@ initialize_workspace
         │
         ▼
      Diagnose ◄────────────────────────┐
-        │                              │
+        │ (nothing to change → END)    │
         ▼                              │
    plan_review  (HITL: approve/reject/edit)
         │
@@ -49,23 +49,24 @@ initialize_workspace
        END
 ```
 
-- **`initialize_workspace`** — walks `repo_path`, builds a file listing, and creates a workflow thread id.
-- **`Diagnose`** — a ReAct agent (reads files via `read_file_numbered` / `read_file_exact` / `list_folder_content`) that investigates the issue, produces a diagnosis, and outputs a structured plan: a list of `{file, instruction}` changes plus an entry-point file to run for a sanity check.
-- **`plan_review`** — **pauses the graph** (`interrupt`) and shows the plan to the user. They can approve, reject, or send free-text feedback that loops back into `Diagnose`.
-- **`propose_patch`** — pops one planned file at a time. It uses a dedicated LLM to write the fix. For file creations, it outputs the full file content. For edits, it uses `SEARCH/REPLACE` diff blocks.
-- **`validate_diff`** — parses the diff blocks, checks they cleanly match the current file content, and blocks edits to test files. Invalid diffs route back to `propose_patch`.
-- **`apply_diff`** — applies the validated change to a memory `virtual_files` dictionary. If there are more files in the plan, it routes back to `propose_patch` to process the next one.
-- **`test_node`** — copies the repo and the `virtual_files` into a `python:3.11-slim` Docker container and runs the target file, capturing pass/fail/timeout.
-- **`diff_review_hitl`** — **pauses the graph** to present a rich, per-file diff review. The user can accept or decline changes on a per-file basis.
-- **`persist_approved`** — takes the accepted files from `diff_review_hitl` and finally writes them to the actual disk.
-- **`escalate`** — reached after too many failed iterations (`max_iterations`); ends the run without applying anything.
+- **`initialize_workspace`** — checks `repo_path` and lists its files (honouring `.gitignore`).
+- **`Diagnose`** — gets the file tree plus file contents (up to 200k characters, files most relevant to the request first) and returns a diagnosis and a structured plan: a list of `{file, instruction, action}`. Entries outside the repo, existing test files and secret files such as `.env` are dropped, and the contents of secret files are never sent to the model.
+- **`plan_review`** — **pauses the graph** (`interrupt`) and shows the plan. The user can approve, cancel, or send feedback, which goes back into `Diagnose`. The revised plan then runs without a second plan review; the diff review still applies.
+- **`propose_patch`** — takes one planned file at a time. New files are written in full, existing files are edited with search/replace blocks.
+- **`validate_diff`** — dry-runs the patch. A search block that is missing or ambiguous sends the graph back to `propose_patch` with the reason.
+- **`apply_diff`** — applies the patch to the in-memory `virtual_files`, then moves on to the next file.
+- **`test_node`** — checks the syntax of changed Python files, then runs `pytest` on the repo plus `virtual_files` in a throwaway Docker container with no network. Failures are fed back to `Diagnose`. If tests can't run (no Docker, no tests, missing dependencies) the change still goes to review, with a warning that says so.
+- **`diff_review_hitl`** — **pauses the graph** for a per-file accept/decline.
+- **`persist_approved`** — writes the accepted files, keeping their line endings. A file you changed on disk during the review is left alone and reported.
+- **`escalate`** — reached after too many failed iterations (`MAX_ITERATIONS`); ends the run without writing anything.
 
 ### Chat layer (`Agent2.py`)
 
-- Exposes `POST /sessions` with `{ message, thread_id, repo_path }`, returning `{ response }`.
-- Maintains per-session state: a cached chat agent, the session's `repo_path`, and any pending workflow interrupt.
-- `INTERRUPT_HANDLERS` maps each interrupt `type` (currently `plan_review`, `human_approval`, plus a generic fallback) to a pair of functions: one that turns the raw interrupt payload into a chat message, and one that turns the user's typed reply (`y`/`n`/free text) back into the structured payload the paused node expects.
-- When a workflow is paused, the next chat message is routed straight to resuming it (`Command(resume=...)`) instead of going through the LLM again.
+- Exposes `POST /sessions` with `{ message, thread_id, repo_path }`, returning `{ response, interrupt }`. `response` is always readable on its own; `interrupt` holds the structured plan or diff while a review is pending, for rich UIs. `GET /health` reports whether the server is up.
+- `INTERRUPT_HANDLERS` maps each interrupt `type` (`plan_review`, `diff_review`, plus a generic fallback) to a pair of functions: one turns the payload into a chat message, the other turns the user's reply into the payload the paused node expects. A reply to a diff review that isn't clearly a decision writes nothing and asks again.
+- When a workflow is paused, the next chat message resumes it directly instead of going through the LLM. If a step crashes (e.g. a rate limit), reply `retry` to continue from that step or `n` to cancel.
+- The server can write to your files, so it listens on `127.0.0.1` only and sends no CORS headers.
+- Sessions live in memory and are lost when the server restarts.
 
 ## Repo layout
 
@@ -75,8 +76,11 @@ initialize_workspace
 | `Assistant.py` | The compiled LangGraph workflow used by `Agent2.py`. |
 | `State.py` | `AgentState` (TypedDict) and the `ValidationResult` / `TestResult` / `ApplyResult` dataclasses shared across nodes. |
 | `llm.py` | Central LLM factory — rate-limited Gemini / OpenAI / local (Ollama-compatible) models, plus the pre-built ReAct agents used by each node. |
-| `tools.py` | File and shell tools available to the LLM agents (`read_file_numbered`, `read_file_exact`, `list_folder_content`, `write_file`, `run_shell_command`). |
-| `nodes/` | One module per graph node — `Initialize`, `Diagnose`, `Plan_review`, `Propose_rewrite`, `Validate_diff`, `Apply_diff`, `test`, `HITL`, `Routing`, `Routing_changes`. |
+| `nodes/` | One module per graph node. `Patch_matching.py` holds the search/replace logic. (`HITL`, `Plan` and `Routing_changes` are only used by the older workflows.) |
+| `utils/repo.py` | Path safety, file listing, and what the model gets to see. |
+| `utils/file_persist.py` | Writing files and building diffs. |
+| `tools.py` | Tools for the older `Agent.py`. |
+| `../tests/` | Test suite. The LLM and Docker are faked, so it needs neither keys nor Docker. |
 | `Agent.py` | Earlier, simpler chat-agent prototype (single tool, no interrupt registry). Superseded by `Agent2.py`. |
 | `Fixing_issue.py` | Earlier standalone version of the workflow graph (no plan review, references a `nodes.commit` module not present in this repo). Superseded by `Assistant.py`. |
 
@@ -84,19 +88,23 @@ initialize_workspace
 
 Python dependencies are listed in `requirements.txt` (install with `pip install -r requirements.txt`). Notable ones:
 
-- `docker` — Python Docker SDK; a running Docker daemon is required for `test_node`
 - `langchain-google-genai` — if using Gemini models
 - `langchain-openai` — if using OpenAI or an OpenAI-compatible local endpoint
 
 You'll also need:
-- **Docker** running locally, since `test_node` spins up a `python:3.11-slim` container to execute the target file.
-- A `.env` file at the repository root with (at minimum):
-  ```
-  LANGSMITH_API_KEY=...       # required — llm.py raises if this is missing
-  GOOGLE_API_KEY=...          # if using the default Gemini models
-  # or
-  LOCAL_LLM_ENDPOINT=http://localhost:11434/v1   # to use a local Ollama-compatible model instead
-  ```
+- **Docker** running locally to test changes. The first run builds a small image (`python:3.11-slim` + pytest). Without Docker the assistant still works, but changes are only syntax-checked.
+- A `.env` file at the repository root:
+
+| Variable | Purpose |
+|---|---|
+| `GOOGLE_API_KEY` | Required for the default Gemini model. |
+| `CODING_MODEL` | Model to use instead of the default. It must support tool calling and structured output. |
+| `LOCAL_LLM_ENDPOINT` | OpenAI-compatible endpoint for non-Gemini, non-GPT model names. Default `http://localhost:11434/v1` (Ollama). |
+| `LANGSMITH_API_KEY` | Optional. Enables LangSmith tracing, which sends prompts, including your code, to LangSmith. |
+| `SANDBOX_IMAGE` | Optional. Docker image with pytest and your project's dependencies. |
+| `SANDBOX_TIMEOUT_SECONDS` | Optional. Test time limit, default 60. |
+
+Small local models (7–8B) can produce patches, but are unreliable at the tool calling the chat layer needs.
 
 ## Running the Backend (APP)
 
@@ -110,7 +118,7 @@ Or manually:
 
 ```bash
 pip install -r requirements.txt
-python APP/Agent2.py              # serves on http://0.0.0.0:8000
+python APP/Agent2.py              # serves on http://127.0.0.1:8000
 ```
 
 Then send chat turns to it:
@@ -128,46 +136,28 @@ The response will either be a normal chat reply, or — once the workflow kicks 
 1. Open the `FrontEnd/Assistant2/vscode-agent-chat/` folder in VS Code.
 2. Run `npm install` to install extension dependencies.
 3. Press `F5` to open a new Extension Development Host window.
-4. Open the Coding Assistant panel to interact directly with the backend running on port `8000`.
+4. Open the AI Coding Assistant panel in the activity bar.
+
+To install it permanently, run `npx @vscode/vsce package` in that folder, then `code --install-extension ai-coding-assistant-chat-0.2.0.vsix`.
+
+Plans have Approve / Cancel buttons. Diffs can be accepted or declined per file, and **Open in editor** shows a change in VS Code's own diff view. If the backend runs elsewhere, set `aiCodingAssistant.serverUrl`.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
 
 ## Notes
 
-- Diffs are always generated as targeted `SEARCH/REPLACE` blocks rather than full-file rewrites, and files matching test-path patterns are never modified.
+- Existing test files are never modified; new ones can be created.
 - Every workflow run gets its own `thread_id`, separate from the chat session's `thread_id`, so the underlying LangGraph checkpointer can track multiple in-flight workflows without cross-talk.
-- `max_iterations` (default 4 in `Agent2.py`) bounds the Diagnose → patch → test retry loop before the run escalates instead of looping forever.
-
-## Last Improvements
-
-### 1. Yes / No Buttons for HITL Instead of Typing `y` / `n`
-
-The current HITL checkpoints (`plan_review` and `human_approval`) require the user to type `y` or `n` in plain text. This is error-prone and feels raw. The improvement would replace free-text input with explicit **Yes** and **No** action buttons surfaced directly in the chat UI (or a dedicated review panel in the VS Code extension). The interrupt handler on the backend already receives a structured payload, so the front-end only needs to send the correct pre-formed string — no backend change is strictly required, but the `INTERRUPT_HANDLERS` in `Agent2.py` should be updated to accept a cleaner boolean/enum payload for robustness.
-
-### 2. Show Diffs Inside the Actual File (Inline Diff View)
-
-At the `human_approval` checkpoint the workflow currently prints the `SEARCH/REPLACE` diff blocks as raw text in the chat. The improvement would render the diff **inline inside the affected file** — i.e., open a diff editor tab (VS Code's built-in `vscode.diff` command) that shows the original file on the left and the proposed change on the right, with additions highlighted in green and deletions in red. This gives the reviewer full context (surrounding code, imports, indentation) instead of an isolated patch snippet. The `apply_diff` node already holds both the original content and the patched content in state, so exposing them through the interrupt payload is straightforward.
-
-### 3. Overall Workflow Improvements
-
-Several areas where the workflow can be made smarter and more reliable:
-
-## Multi-File Edits & File Creation (Updated Quality)
-
-The workflow has been fundamentally upgraded to robustly support multi-file edits and creating new files from scratch:
-
-- **Iterative Patching:** The agent now processes each file sequentially via `propose_patch`. This isolates the LLM's context per file, significantly reducing hallucinations and syntax errors compared to generating a massive multi-file diff in a single prompt.
-- **File Creation capability:** If a task requires a new file, the planner sets `action: "create"`. The patcher then bypasses `SEARCH/REPLACE` logic and directly outputs the complete content of the new file.
-- **In-Memory Virtual Store:** File modifications are now strictly held in `virtual_files` (memory) and are passed along the graph state. The actual files on disk are completely untouched until the final `persist_approved` node, meaning discarded fixes leave zero mess on disk and no `git checkout` is required.
-- **Smarter Retry Routing:** When `validate_diff` fails, the graph routes back to `propose_patch` rather than `Diagnose`. This saves an expensive LLM reasoning step, as the diagnosis remains valid and only the patch formatting or application failed.
-- **Per-file HITL Review:** `human_approval` has been replaced with `diff_review_hitl`, which supports rejecting specific files from the patch while approving others, all seamlessly synced back to disk via `persist_approved`.
+- `MAX_ITERATIONS` (4, in `Agent2.py`) bounds the Diagnose → patch → test retry loop before the run escalates instead of looping forever.
 
 ## Future Improvements
 
 - **Parallel patch generation** — `propose_patch` currently processes planned files sequentially. Files that are independent of each other could be patched in parallel (e.g. via `asyncio.gather`) to cut wall-clock time on multi-file fixes.
 - **Plan diffing on re-plan** — when the user rejects a plan and provides feedback, the new plan is shown in full. Highlighting what *changed* between the previous plan and the revised one (added/removed/modified steps) would help the user quickly verify their feedback was incorporated.
-- **Hybrid Search and Replace** — Update the patch schema to include approximate `start_line` and `end_line` fields to augment the exact string matching, making edits even more robust to identical repeated code blocks (similar to Antigravity and Claude CLI).
-
-## Recent Upgrades
-
-- **Context Optimization (Diagnose):** The agent no longer receives a raw dump of the entire repository. It now uses pre-computed file summaries and project analysis to dramatically reduce context-window bloat and improve reasoning.
-- **Incremental Test Feedback:** The `test_node` now passes captured stdout/stderr from Docker failures directly back into the agent's state (`Prev_Failed_Diagnose`), giving the LLM the exact error signal needed to self-correct on the next iteration.
-- **Resilient Patching:** `Propose_rewrite` is now aware of previous failed attempts to avoid repeating mistakes, and `Validate_diff` automatically forgives and corrects minor file-path hallucinations.
+- **Languages other than Python** — the sandbox only runs `pytest`; changes in other languages reach the review untested.
+- **Persistent sessions** — swap the in-memory checkpointers for SQLite so a restart doesn't lose a pending review.

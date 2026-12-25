@@ -1,87 +1,34 @@
-from State import AgentState, ApplyResult
-from pathlib import Path
-
-from nodes.Patch_matching import apply_match
-from utils.file_persist import apply_changes
 from langsmith import traceable
+
+from State import AgentState, ApplyResult
+from nodes.Patch_matching import apply_blocks
+from utils.file_persist import read_disk_version
+from utils.repo import resolve_in_repo
 
 
 @traceable(name="apply_diff")
-def apply_diff(state: AgentState, auto_apply: bool = False) -> dict:
-    validation = state.get('validation_result')
-    if not validation:
-        return {'apply_diff': ApplyResult(success=False, error_message="No validation result found.")}
+def apply_diff(state: AgentState) -> dict:
+    """
+    Applies the validated patch to the in-memory virtual_files. Nothing is
+    written to disk here - persist_approved does that after human review.
+    """
+    repo_path = state["repo_path"]
+    target = resolve_in_repo(repo_path, state["current_change"]["file"])
+    virtual_files = dict(state.get("virtual_files") or {})
+    base_files = dict(state.get("base_files") or {})
 
-    if not validation.valid:
-        return {'apply_diff': ApplyResult(
-            success=False,
-            error_message=f"Cannot apply - diff failed validation: {validation.reason}",
-        )}
+    # Remember what the edit was based on, so persist_approved can tell if the
+    # user changed the file in the meantime.
+    if target not in base_files:
+        base_files[target] = read_disk_version(target)
 
-    # read the ACTUAL structured patch, not a stringified/parsed version of it -
-    # validation_result only carries the verdict, Propose_change is the source of truth
-    patch = state.get("Propose_change")
-    if not patch or not patch.blocks:
-        return {'apply_diff': ApplyResult(
-            success=False,
-            error_message="No proposed patch blocks found to apply.",
-        )}
-
-    current_change = state.get("current_change")
-    target_file = current_change.get("file") if current_change else None
-
-    try:
-        vf = state.get("virtual_files")
-        virtual_files = vf.copy() if vf else {}
-
-        import os
-        for block in patch.blocks:
-            filepath = block.file_path
-
-            if target_file:
-                norm_filepath = os.path.normpath(filepath)
-                norm_target = os.path.normpath(target_file)
-                if norm_filepath != norm_target and not norm_target.endswith(os.sep + norm_filepath):
-                    if Path(target_file).name == Path(filepath).name or not os.path.isabs(filepath):
-                        filepath = target_file
-                    else:
-                        raise ValueError(f"Attempted to modify {filepath}, but current target is {target_file}")
-                else:
-                    filepath = target_file
-                # new file creation - set entire content directly
-                virtual_files[filepath] = block.replace
-                continue
-
-            content = virtual_files.get(filepath)
-            if content is None:
-                content = Path(filepath).read_text(encoding="utf-8", errors="ignore")
-
-            # uses the SAME matcher validate_diff already confirmed would
-            # succeed - this can only fail here if something changed the
-            # file between validation and apply (e.g. a prior block in
-            # this same patch already modified it), never due to the
-            # validate/apply logic disagreeing with itself
-            new_content = apply_match(block.search, block.replace, content)
-            if new_content is None:
-                raise ValueError(f"Search block for {filepath} no longer matches - file may have changed since validation.")
-
-            virtual_files[filepath] = new_content
-
-    except Exception as e:
-        return {'apply_diff': ApplyResult(
-            success=False,
-            error_message=f"Failed to apply patch blocks: {str(e)}",
-        )}
-
-    if auto_apply:
-        for filepath, new_content in virtual_files.items():
-            apply_changes(filepath, new_content)
+    virtual_files[target] = apply_blocks(
+        state["Propose_change"].blocks, target, repo_path, virtual_files
+    )
 
     return {
-        'apply_diff': ApplyResult(success=True),
-        'virtual_files': virtual_files,
-        'changes_to_make': state.get("changes_to_make", [])[1:],
+        "apply_diff": ApplyResult(success=True),
+        "virtual_files": virtual_files,
+        "base_files": base_files,
+        "changes_to_make": state.get("changes_to_make", [])[1:],
     }
-
-
-

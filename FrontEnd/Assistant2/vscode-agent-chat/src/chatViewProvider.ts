@@ -1,11 +1,12 @@
 import * as vscode from 'vscode';
-import { randomUUID } from 'crypto';
-import { sendMessageToAgent, AgentApiError } from './agentClient';
+import { randomBytes, randomUUID } from 'crypto';
+import { sendMessageToAgent, AgentApiError, AgentReply } from './agentClient';
+import { DiffPreview } from './diffPreview';
 
 /**
  * Webview sidebar that lets the user chat with the Agent2.py backend.
  * Every user message is sent with the current thread_id and the
- * workspace's repo_path; the AI reply is streamed back into the panel.
+ * workspace's repo_path; the reply is posted back into the panel.
  */
 export class ChatViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = 'aiCodingAssistant.chatView';
@@ -13,13 +14,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private _view?: vscode.WebviewView;
   private _threadId: string = randomUUID();
 
-  constructor(private readonly _extensionUri: vscode.Uri) {}
+  constructor(private readonly _extensionUri: vscode.Uri, private readonly _diffPreview: DiffPreview) {}
 
-  public resolveWebviewView(
-    webviewView: vscode.WebviewView,
-    _context: vscode.WebviewViewResolveContext,
-    _token: vscode.CancellationToken
-  ): void {
+  public resolveWebviewView(webviewView: vscode.WebviewView): void {
     this._view = webviewView;
 
     webviewView.webview.options = {
@@ -34,18 +31,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'userMessage':
           await this._handleUserMessage(msg.value ?? '');
           break;
+        case 'openDiff':
+          await this._diffPreview.open(msg.value ?? '');
+          break;
         case 'newSession':
-          this._threadId = randomUUID();
-          this._post('sessionReset', this._threadId);
+          this.startNewSession();
           break;
       }
     });
   }
 
-  /** Called from a command palette entry / button to start a fresh thread. */
+  /** Called from the command palette or the panel's button to start a fresh thread. */
   public startNewSession(): void {
     this._threadId = randomUUID();
-    this._post('sessionReset', this._threadId);
+    this._post('sessionReset');
   }
 
   private async _handleUserMessage(message: string): Promise<void> {
@@ -56,38 +55,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     const repoPath = this._getRepoPath();
     if (!repoPath) {
-      this._post(
-        'agentMessage',
-        'No workspace folder is open. Open the repo you want the assistant to work on and try again.'
-      );
+      this._post('agentMessage', {
+        response: 'No workspace folder is open. Open the repo you want the assistant to work on and try again.',
+      });
       return;
     }
 
+    const baseUrl = vscode.workspace
+      .getConfiguration('aiCodingAssistant')
+      .get<string>('serverUrl', 'http://127.0.0.1:8000');
+
+    const threadId = this._threadId;
+    let reply: AgentReply;
     this._post('agentThinking', true);
     try {
-      const reply = await sendMessageToAgent(trimmed, this._threadId, repoPath);
-      this._post('agentMessage', reply);
+      reply = await sendMessageToAgent(trimmed, threadId, repoPath, baseUrl);
     } catch (err) {
       const text = err instanceof AgentApiError ? err.message : `Unexpected error: ${(err as Error).message}`;
-      this._post('agentMessage', `⚠️ ${text}`);
-    } finally {
-      this._post('agentThinking', false);
+      reply = { response: `⚠️ ${text}` };
     }
+
+    if (threadId !== this._threadId) {
+      return; // the user started a new session while this was running
+    }
+    this._diffPreview.setFiles(reply.interrupt?.files ?? []);
+    this._post('agentThinking', false);
+    this._post('agentMessage', reply);
   }
 
   private _getRepoPath(): string | undefined {
-    const folders = vscode.workspace.workspaceFolders;
-    return folders && folders.length > 0 ? folders[0].uri.fsPath : undefined;
+    return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   }
 
-  private _post(type: string, value: unknown): void {
+  private _post(type: string, value?: unknown): void {
     this._view?.webview.postMessage({ type, value });
   }
 
   private _getHtml(webview: vscode.Webview): string {
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this._extensionUri, 'media', 'main.js'));
     const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this._extensionUri, 'media', 'main.css'));
-    const nonce = getNonce();
+    const nonce = randomBytes(16).toString('hex');
 
     return /* html */ `<!DOCTYPE html>
 <html lang="en">
@@ -104,22 +111,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   <div id="toolbar">
     <button id="new-session-btn" title="Start a new conversation">New session</button>
   </div>
-  <div id="chat-log"></div>
+  <div id="chat-log" role="log"></div>
   <div id="input-row">
-    <textarea id="message-input" rows="2" placeholder="Describe a bug to fix or a feature to add…"></textarea>
+    <textarea id="message-input" rows="2" aria-label="Message" placeholder="Ask about the code, or describe a bug to fix or a feature to add…"></textarea>
     <button id="send-btn">Send</button>
   </div>
   <script nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;
   }
-}
-
-function getNonce(): string {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  let text = '';
-  for (let i = 0; i < 32; i++) {
-    text += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return text;
 }

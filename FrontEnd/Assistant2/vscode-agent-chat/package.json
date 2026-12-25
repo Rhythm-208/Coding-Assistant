@@ -2,7 +2,7 @@
   "name": "ai-coding-assistant-chat",
   "displayName": "AI Coding Assistant",
   "description": "Chat sidebar that delegates coding tasks to the Agent2.py FastAPI backend",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "rhythm-208",
   "repository": {
     "type": "git",
@@ -11,7 +11,9 @@
   "engines": {
     "vscode": "^1.85.0"
   },
-  "categories": ["Other"],
+  "categories": [
+    "Other"
+  ],
   "activationEvents": [],
   "main": "./out/extension.js",
   "contributes": {
@@ -38,7 +40,18 @@
         "command": "aiCodingAssistant.newSession",
         "title": "AI Coding Assistant: New Session"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "AI Coding Assistant",
+      "properties": {
+        "aiCodingAssistant.serverUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8000",
+          "scope": "machine",
+          "description": "Address of the Agent2.py backend. Your code and messages are sent to it."
+        }
+      }
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",

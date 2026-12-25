@@ -5,7 +5,7 @@ from dotenv import load_dotenv
 
 from State import AgentState
 from nodes.Initialize import initialize_workspace
-from nodes.Diagnose import Diagnose
+from nodes.Diagnose import Diagnose, no_changes, route_after_diagnosis
 from nodes.Propose_rewrite import propose_patch
 from nodes.Validate_diff import validate_diff, route_after_validation
 from nodes.Apply_diff import apply_diff
@@ -14,7 +14,6 @@ from nodes.Diff_review_hitl import diff_review_hitl
 from nodes.Persist_approved import persist_approved
 from nodes.Routing import route_after_test, escalate
 
-# The user will need to create this node and update state (as instructed in Arc.txt)
 from nodes.Plan_review import plan_review
 
 def route_next_file(state: AgentState):
@@ -35,11 +34,7 @@ def route_after_plan_review(state: AgentState):
         return "end"
     elif status == "edit":
         return "Diagnose"
-    else: # "approved"
-        changes = state.get("changes_to_make", [])
-        if changes and len(changes) > 0:
-            return "propose_patch"
-    return "Diagnose"
+    return "propose_patch"  # approved; plan_review only runs when there are changes
 
 graph = StateGraph(AgentState)
 
@@ -47,6 +42,7 @@ graph = StateGraph(AgentState)
 graph.add_node("initialize_workspace", initialize_workspace)
 graph.add_node("Diagnose", Diagnose)
 graph.add_node("plan_review", plan_review)
+graph.add_node("no_changes", no_changes)
 graph.add_node("propose_patch", propose_patch)
 graph.add_node("validate_diff", validate_diff)
 graph.add_node("apply_diff", apply_diff)
@@ -58,7 +54,13 @@ graph.add_node("escalate", escalate)
 # --- Add Edges ---
 graph.add_edge(START, "initialize_workspace")
 graph.add_edge("initialize_workspace", "Diagnose")
-graph.add_edge("Diagnose", "plan_review")
+graph.add_edge("no_changes", END)
+
+graph.add_conditional_edges(
+    "Diagnose",
+    route_after_diagnosis,
+    {"plan_review": "plan_review", "escalate": "escalate", "no_changes": "no_changes"}
+)
 
 graph.add_conditional_edges(
     "plan_review",

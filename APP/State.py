@@ -15,8 +15,9 @@ class ValidationResult:
 @dataclass
 class TestResult:
     passed:bool
-    outcome: str = "" # "passed" | "failed" | "timeout"
+    outcome: str = "" # "passed" | "no_tests" | "inconclusive" | "skipped" | "failed" | "timeout"
     failure_text: str = ""
+    note: str = ""  # what was actually checked, shown to the user in the diff review
 
 
 @dataclass
@@ -41,6 +42,7 @@ class AgentState(TypedDict):
     repo_files: Optional[List[str]]
     test_result: Optional[TestResult]
     virtual_files: Optional[dict] # tracks modified file content without writing to disk
+    base_files: Optional[dict] # on-disk content each virtual file was based on (None = new file)
 
     plan_approval_status: Optional[str] # "approved", "rejected", "edit"
     plan_feedback: Optional[str]
@@ -48,7 +50,7 @@ class AgentState(TypedDict):
 
     approved: Optional[bool]
 
-    status: Optional[str]  # "done" | "rejected" | "escalated" | "failed"
+    status: Optional[str]  # "done" | "rejected" | "escalated" | "failed" | "no_changes"
 
     iteration: int
     max_iterations: int

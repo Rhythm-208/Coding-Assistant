@@ -1,78 +1,118 @@
 from pathlib import Path
-from State import AgentState
-from llm import gemini_llm
-
+from typing import List, Literal
 
 from pydantic import BaseModel, Field
-from typing import List
+
+from State import AgentState
+from llm import gemini_llm
+from utils.repo import build_repo_context, is_secret_file, is_test_file, resolve_in_repo, to_relative
+
 
 class FileChange(BaseModel):
-    file: str = Field(description="Absolute path to the file to change or create")
+    file: str = Field(description="Path of the file to change or create, relative to the repository root")
     instruction: str = Field(description="Specific instruction for what to change or create in the file")
-    action: str = Field(default="edit", description="'create' for a brand-new file that does not exist yet, 'edit' to modify an existing file")
+    action: Literal["edit", "create"] = Field(default="edit", description="'create' for a brand-new file that does not exist yet, 'edit' to modify an existing file")
+
 
 class DiagnoseAndPlan(BaseModel):
     diagnosis: str = Field(description="What is wrong, in which files, and what needs to be changed.")
-    changes_to_make: List[FileChange]
-    file_path: str = Field(description="The absolute path of a single file in the repository that should be executed to verify the code runs without errors.")
+    changes_to_make: List[FileChange] = Field(description="Files to change, in dependency order. Empty if nothing needs to change.")
+
+
+def format_failures(state: AgentState) -> str:
+    """The latest failed attempts, so the model doesn't repeat them."""
+    failures = state.get("Prev_Failed_Diagnose") or []
+    if not failures:
+        return ""
+    text = "\n".join(f"- {getattr(m, 'content', m)}" for m in failures[-4:])
+    return f"\nPREVIOUS FAILED ATTEMPTS (do NOT repeat these mistakes):\n{text}\n"
+
+
+def _invoke_structured(prompt: str) -> DiagnoseAndPlan | None:
+    return gemini_llm.with_structured_output(DiagnoseAndPlan).invoke(prompt)
+
+
+def _normalise_changes(changes: list[FileChange], repo_path: str) -> tuple[list[dict], list[str]]:
+    """Resolve paths and drop entries the workflow would refuse to apply anyway."""
+    kept, notes = [], []
+    for change in changes:
+        try:
+            full = resolve_in_repo(repo_path, change.file)
+        except ValueError as e:
+            notes.append(f"Skipped: {e}")
+            continue
+        rel = to_relative(repo_path, full)
+        exists = Path(full).exists()
+        if exists and is_test_file(rel):
+            notes.append(f"Skipped {rel}: existing test files are never modified.")
+        elif is_secret_file(rel):
+            notes.append(f"Skipped {rel}: files that may hold secrets are never modified.")
+        else:
+            kept.append({
+                "file": full,
+                "display_path": rel,
+                "instruction": change.instruction,
+                "action": "edit" if exists else "create",
+            })
+    return kept, notes
 
 
 def Diagnose(state: AgentState) -> dict:
-    # Gather previous failed attempts so the LLM doesn't repeat them
-    prev_failures = state.get("Prev_Failed_Diagnose", [])
-    failure_context = ""
-    if prev_failures:
-        failure_context = "\n\nPREVIOUS FAILED ATTEMPTS (do NOT repeat these):\n"
-        for msg in prev_failures:
-            content = msg.content if hasattr(msg, "content") else str(msg)
-            failure_context += f"- {content}\n"
+    repo_path = state["repo_path"]
+    request = state.get("message") or state.get("prompt") or ""
+    virtual_files = state.get("virtual_files") or {}
 
-    plan_feedback = state.get('plan_feedback')
-    feedback_section = f"\nPREVIOUS PLAN FEEDBACK:\nThe user reviewed your previous plan and provided the following feedback/edit request: {plan_feedback}\nPlease incorporate this feedback into your new plan.\n" if plan_feedback else ""
-
-    # Get the summaries and analysis from the state
-    file_summaries = state.get("file_summaries", {})
-    project_analysis = state.get("project_analysis", "")
-
-    file_contents_text = "\n".join(f"File: {path}\nContent:\n{content}" for path, content in file_summaries.items())
+    extra = ""
+    if virtual_files:
+        extra = (
+            "\nA previous attempt is already applied to the files shown below, but it failed. "
+            "Plan only the further changes needed on top of it.\n"
+        )
+    elif state.get("plan_feedback"):
+        old_plan = "\n".join(
+            f"- {c.get('display_path', c['file'])}: {c['instruction']}"
+            for c in state.get("changes_to_make") or []
+        )
+        extra = (
+            f"\nPREVIOUS PLAN FEEDBACK:\nThe user reviewed this plan:\n{old_plan}\n"
+            f"and asked for this change to it: {state['plan_feedback']}\n"
+        )
 
     prompt = f"""You are a senior software developer. There is the following issue/request:
-message: {state.get("message", state.get("prompt", ""))}
-repo_path: {state.get('repo_path')}
-{feedback_section}
+{request}
+{extra}{format_failures(state)}
+{build_repo_context(repo_path, request, virtual_files)}
 
-Here is the overall analysis of the project structure and the issue:
-{project_analysis}
-
-Here are the contents of all files in the project:
-{file_contents_text}
-
-Based on the file contents and analysis, please:
+Based on the files above:
 1. Diagnose what is wrong, in which files, and what needs to be changed.
-2. Determine the list of files that need to be changed, and a specific instruction for what to change in each file.
-3. Provide the absolute path of a single file in the repository that can be run (e.g., the main entrypoint or a relevant script) to check if the changes successfully run without errors.
+2. List the files that need to be changed, with a specific, self-contained instruction for each one.
+   Only change what the request needs.
 
-If the fix requires creating a new file that does not exist yet, set action to "create" for that entry.
-If modifying an existing file, set action to "edit" (the default).
-{failure_context}
+Set action to "create" for a file that does not exist yet, otherwise "edit".
+Never plan a change to an existing test file. If the change deserves a test, you may create a new
+test file, in the style of the existing tests.
+If your diagnosis says some code is wrong or missing, the file to fix MUST be in the list.
+Return an empty list only when the request is already satisfied or too unclear to act on, and say
+which in the diagnosis.
 """
-
-    structured_llm = gemini_llm.with_structured_output(DiagnoseAndPlan)
-    response = structured_llm.invoke(prompt)
-
-    if response:
-        changes = [change.model_dump() for change in response.changes_to_make]
-        file_path = response.file_path
-        final_answer = response.diagnosis
+    response = _invoke_structured(prompt)
+    if response is None:
+        changes, diagnosis = [], "The model did not return a usable plan. Please try again."
     else:
-        changes = []
-        file_path = ""
-        final_answer = "Failed to generate diagnosis."
+        changes, notes = _normalise_changes(response.changes_to_make, repo_path)
+        diagnosis = "\n".join([response.diagnosis, *notes])
 
+    return {"Diagnose": diagnosis, "changes_to_make": changes}
+
+
+def route_after_diagnosis(state: AgentState) -> str:
+    if state.get("changes_to_make"):
+        return "plan_review"
+    return "escalate" if state.get("iteration", 0) > 0 else "no_changes"
+
+
+def no_changes(state: AgentState) -> dict:
     return {
-        "Diagnose": final_answer,
-        "Prev_Failed_Diagnose": [("assistant", f"Failed diagnosis attempt: {final_answer}")],
-        "changes_to_make": changes,
-        "file_path": file_path
+        "status": "no_changes",
+        "messages": [("assistant", f"I have no changes to propose.\n\n{state.get('Diagnose')}")],
     }
-

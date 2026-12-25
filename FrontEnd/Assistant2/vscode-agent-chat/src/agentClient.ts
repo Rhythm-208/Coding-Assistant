@@ -1,27 +1,52 @@
 /**
  * Thin HTTP client for the Agent2.py FastAPI server.
  *
- * The server exposes a single endpoint:
  *   POST /sessions
  *   body: { message: string, thread_id: string, repo_path: string }
- *   returns: { response: string }
+ *   returns: { response: string, interrupt: object | null }
  *
- * It handles both a normal chat turn AND resuming a paused workflow
- * (plan review / human approval) transparently — from the extension's
- * point of view it's always "send a message, get an AI message back".
+ * The same call handles a normal chat turn AND answers a paused workflow.
+ * `interrupt` is set while the server is waiting for a plan or diff review.
  */
 
-export interface AgentChatRequest {
-  message: string;
-  thread_id: string;
-  repo_path: string;
+import * as http from 'http';
+import * as https from 'https';
+
+export interface PlanStep {
+  file: string;
+  display_path?: string;
+  instruction: string;
+  action?: string;
 }
 
-export interface AgentChatResponse {
+export interface DiffHunk {
+  old_start: number;
+  old_count: number;
+  new_start: number;
+  new_count: number;
+  lines: { type: 'context' | 'add' | 'remove'; content: string }[];
+}
+
+export interface DiffFile {
+  file: string;
+  display_path: string;
+  is_new: boolean;
+  new_content: string;
+  hunks: DiffHunk[];
+}
+
+export interface AgentInterrupt {
+  type: string;
+  message?: string;
+  diagnosis?: string;
+  changes_to_make?: PlanStep[];
+  files?: DiffFile[];
+}
+
+export interface AgentReply {
   response: string;
+  interrupt?: AgentInterrupt | null;
 }
-
-const DEFAULT_BASE_URL = 'http://localhost:8000';
 
 export class AgentApiError extends Error {
   constructor(message: string, public readonly status?: number) {
@@ -31,50 +56,63 @@ export class AgentApiError extends Error {
 }
 
 /**
- * Sends one chat turn to the agent and returns its reply text.
+ * Sends one chat turn to the agent.
  *
- * @param message   The user's message (a question, instruction, or a
- *                  plain 'y'/'n'/feedback reply to a pending plan/diff).
- * @param threadId  Stable id for this chat session (used as LangGraph
- *                  checkpoint thread_id on the server).
- * @param repoPath  Absolute path to the repo the agent should operate on.
- * @param baseUrl   Override for the Agent2.py server base URL.
+ * Uses http.request rather than fetch: Node's fetch gives up after 5 minutes
+ * without response headers, and a multi-file run can take longer than that.
  */
 export async function sendMessageToAgent(
   message: string,
   threadId: string,
   repoPath: string,
-  baseUrl: string = DEFAULT_BASE_URL
-): Promise<string> {
-  let res: Response;
+  baseUrl: string
+): Promise<AgentReply> {
+  const body = JSON.stringify({ message, thread_id: threadId, repo_path: repoPath });
 
+  let status: number;
+  let text: string;
   try {
-    res = await fetch(`${baseUrl}/sessions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        message,
-        thread_id: threadId,
-        repo_path: repoPath,
-      } satisfies AgentChatRequest),
-    });
+    ({ status, text } = await post(new URL('/sessions', baseUrl), body));
   } catch (err) {
     throw new AgentApiError(
-      `Could not reach agent server at ${baseUrl}. Is Agent2.py running? (${(err as Error).message})`
+      `Could not reach the agent server at ${baseUrl}. Is it running? Start it with start_backend.ps1. (${(err as Error).message})`
     );
   }
 
-  if (!res.ok) {
-    let detail = '';
-    try {
-      const body = (await res.json()) as { detail?: string };
-      detail = body?.detail ?? JSON.stringify(body);
-    } catch {
-      detail = await res.text().catch(() => '');
-    }
-    throw new AgentApiError(`Agent request failed (${res.status}): ${detail}`, res.status);
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = undefined;
   }
 
-  const data = (await res.json()) as AgentChatResponse;
-  return data.response;
+  if (status !== 200 || !data) {
+    const detail = (data as { detail?: unknown } | undefined)?.detail ?? text;
+    throw new AgentApiError(
+      `Agent request failed (${status}): ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`,
+      status
+    );
+  }
+  return data as AgentReply;
+}
+
+function post(url: URL, body: string): Promise<{ status: number; text: string }> {
+  const client = url.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = client.request(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', reject);
+      }
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
 }
